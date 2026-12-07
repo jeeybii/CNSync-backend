@@ -229,6 +229,7 @@ class AssessmentController extends Controller
                 $tosRun,
                 $items,
                 fn (QuestionItem $item): int => (int) $item->sequence,
+                true,
             );
 
             if ($assessment->number_of_sets === 2 && ! empty($assessment->set_b_sequence)) {
@@ -242,6 +243,7 @@ class AssessmentController extends Controller
                     $tosRun,
                     $items,
                     fn (QuestionItem $item): int => $setBPositions[$item->id] ?? (int) $item->sequence,
+                    true,
                 );
             }
         }
@@ -273,13 +275,17 @@ class AssessmentController extends Controller
      * Builds the CNSC-format TOS from question items and TOS run allocations.
      *
      * Topics are ordered according to the original syllabus order stored in `TosRun->topics`.
-     * For each topic × bloom level cell, item numbers are collected via `$positionOf` so the
-     * same method works for both Set A (original sequence) and Set B (shuffled sequence).
+     * Set A uses the finalized allocation plan so the editor and exports remain identical
+     * to Review TOS. Set B uses actual shuffled positions while retaining the same cells.
      *
      * @param  Collection<int, QuestionItem>  $items
      */
-    private function buildComputedTos(TosRun $tosRun, Collection $items, \Closure $positionOf): array
-    {
+    private function buildComputedTos(
+        TosRun $tosRun,
+        Collection $items,
+        \Closure $positionOf,
+        bool $useFinalizedAllocation = false,
+    ): array {
         $allocations = $tosRun->allocations;
 
         // Use the bloom_distribution keys (all requested levels) instead of
@@ -322,7 +328,10 @@ class AssessmentController extends Controller
 
         $normalizedWeights = $this->largestRemainderRound($rescaled, 100);
 
-        $topicRows = $orderedTopicNames->values()->map(function (string $topicName, int $idx) use ($allocationsByTopic, $bloomLevels, $items, $positionOf, $normalizedWeights): array {
+        $topicRows = [];
+        $nextItem = 1;
+
+        foreach ($orderedTopicNames->values() as $idx => $topicName) {
             $firstAlloc = $allocationsByTopic->get($topicName)->first();
             $topicItems = $items->filter(
                 fn (QuestionItem $item): bool => $item->topic_name === $topicName
@@ -330,30 +339,50 @@ class AssessmentController extends Controller
 
             $bloomData = [];
             foreach ($bloomLevels as $bloomLevel) {
-                $levelItems = $topicItems
-                    ->filter(fn (QuestionItem $item): bool => $item->bloom_level->value === $bloomLevel)
-                    ->sortBy($positionOf);
+                if ($useFinalizedAllocation) {
+                    $itemCount = (int) $allocationsByTopic->get($topicName)
+                        ->where('bloom_level.value', $bloomLevel)
+                        ->sum('item_count');
+                    $sourceSequences = $itemCount > 0
+                        ? range($nextItem, $nextItem + $itemCount - 1)
+                        : [];
+                    $positions = collect($sourceSequences)
+                        ->map(function (int $sequence) use ($items, $positionOf): int {
+                            $item = $items->first(
+                                fn (QuestionItem $candidate): bool => (int) $candidate->sequence === $sequence
+                            );
 
-                $positions = $levelItems
-                    ->map(fn (QuestionItem $item): int => $positionOf($item))
-                    ->values()
-                    ->toArray();
+                            return $item instanceof QuestionItem ? $positionOf($item) : $sequence;
+                        })
+                        ->sort()
+                        ->values()
+                        ->all();
+                    $nextItem += $itemCount;
+                } else {
+                    $positions = $topicItems
+                        ->filter(fn (QuestionItem $item): bool => $item->bloom_level->value === $bloomLevel)
+                        ->sortBy($positionOf)
+                        ->map(fn (QuestionItem $item): int => $positionOf($item))
+                        ->values()
+                        ->toArray();
+                    $itemCount = count($positions);
+                }
 
                 $bloomData[$bloomLevel] = [
-                    'item_count' => count($positions),
+                    'item_count' => $itemCount,
                     'item_numbers' => $positions,
                     'item_range' => $this->formatItemRange($positions),
                 ];
             }
 
-            return [
+            $topicRows[] = [
                 'topic_name' => $topicName,
                 'hours' => (float) $firstAlloc->topic_hours,
                 'weight' => $normalizedWeights[$idx],
-                'total_items' => $topicItems->count(),
+                'total_items' => array_sum(array_column($bloomData, 'item_count')),
                 'bloom_levels' => $bloomData,
             ];
-        })->values()->toArray();
+        }
 
         // Column totals
         $totalsByBloom = [];
@@ -371,7 +400,7 @@ class AssessmentController extends Controller
             'totals' => [
                 'hours' => (float) collect($topicRows)->sum('hours'),
                 'weight' => 100.0,
-                'total_items' => $items->count(),
+                'total_items' => array_sum(array_column($topicRows, 'total_items')),
                 'by_bloom_level' => $totalsByBloom,
             ],
         ];
